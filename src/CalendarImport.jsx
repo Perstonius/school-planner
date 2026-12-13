@@ -3,34 +3,82 @@ import { useState } from "react";
 
 function unfoldICS(text) {
   return text
+    .replace(/^\uFEFF/, "")
     .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
     .replace(/\n[ \t]/g, "")
     .split("\n");
 }
 
-function getValue(lines, key) {
-  const line = lines.find((item) =>
-    item.startsWith(key + ":") || item.startsWith(key + ";")
-  );
-
-  if (!line) return "";
-
-  return line.substring(line.indexOf(":") + 1)
-    .replace(/\\n/g, " ")
+function decodeText(value = "") {
+  return value
+    .replace(/\\[nN]/g, "\n")
     .replace(/\\,/g, ",")
     .replace(/\\;/g, ";")
     .replace(/\\\\/g, "\\")
     .trim();
 }
 
-function parseDate(value) {
-  if (!value) return "";
+function getProperty(lines, name) {
+  const line = lines.find((item) =>
+    item.startsWith(name + ":") ||
+    item.startsWith(name + ";")
+  );
 
-  const date = value.substring(0, 8);
+  if (!line) return null;
 
-  if (!/^\d{8}$/.test(date)) return "";
+  const colon = line.indexOf(":");
+  if (colon === -1) return null;
 
-  return `${date.substring(0, 4)}-${date.substring(4, 6)}-${date.substring(6, 8)}`;
+  const left = line.substring(0, colon);
+  const value = line.substring(colon + 1);
+
+  const params = {};
+  left.split(";").slice(1).forEach((part) => {
+    const index = part.indexOf("=");
+    if (index !== -1) {
+      params[part.substring(0, index).toUpperCase()] =
+        part.substring(index + 1).replace(/^"|"$/g, "");
+    }
+  });
+
+  return { value, params };
+}
+
+function parseDate(property) {
+  if (!property?.value) return "";
+
+  const value = property.value.trim();
+
+  // All-day event: YYYYMMDD
+  if (/^\d{8}$/.test(value)) {
+    return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
+  }
+
+  // Date-time event: YYYYMMDDTHHMMSSZ or YYYYMMDDTHHMMSS
+  const match = value.match(
+    /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/
+  );
+
+  if (!match) return "";
+
+  const [, year, month, day, hour, minute, second = "00", utc] = match;
+
+  // UTC timestamps are converted to the student's local date.
+  if (utc) {
+    const date = new Date(
+      Date.UTC(+year, +month - 1, +day, +hour, +minute, +second)
+    );
+
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, "0");
+    const d = String(date.getDate()).padStart(2, "0");
+
+    return `${y}-${m}-${d}`;
+  }
+
+  // Floating local date-times retain their calendar date.
+  return `${year}-${month}-${day}`;
 }
 
 function parseICS(text) {
@@ -41,37 +89,48 @@ function parseICS(text) {
   for (const line of lines) {
     if (line === "BEGIN:VEVENT") {
       current = [];
-    } else if (line === "END:VEVENT" && current) {
-      const summary = getValue(current, "SUMMARY");
-      const startLine = current.find((item) =>
-        item.startsWith("DTSTART:")
-        || item.startsWith("DTSTART;")
+      continue;
+    }
+
+    if (line === "END:VEVENT" && current) {
+      const summary = decodeText(
+        getProperty(current, "SUMMARY")?.value
       );
 
-      const startValue = startLine
-        ? startLine.substring(startLine.indexOf(":") + 1)
-        : "";
+      const start = getProperty(current, "DTSTART");
+      const date = parseDate(start);
 
-      const date = parseDate(startValue);
+      const description = decodeText(
+        getProperty(current, "DESCRIPTION")?.value
+      );
+
+      const location = decodeText(
+        getProperty(current, "LOCATION")?.value
+      );
+
+      const uid = getProperty(current, "UID")?.value || "";
 
       if (summary && date) {
-        const isTest = /\b(test|exam|quiz)\b/i.test(summary);
+        const isTest = /\b(test|exam|quiz|midterm|final)\b/i.test(summary);
 
         events.push({
-          id: `${Date.now()}-${events.length}`,
-          externalId: getValue(current, "UID"),
+          id: crypto.randomUUID(),
+          externalId: uid,
           title: summary,
           type: isTest ? "Test" : "Assignment",
           date,
-          description: getValue(current, "DESCRIPTION"),
-          location: getValue(current, "LOCATION"),
+          description,
+          location,
           completed: false,
           selected: true,
         });
       }
 
       current = null;
-    } else if (current) {
+      continue;
+    }
+
+    if (current) {
       current.push(line);
     }
   }
@@ -105,7 +164,9 @@ export default function CalendarImport({ events, setEvents }) {
         const parsed = parseICS(reader.result);
 
         if (parsed.length === 0) {
-          setError("No usable calendar events were found in this file.");
+          setError(
+            "No usable events found. Make sure this is a valid calendar export."
+          );
           return;
         }
 
@@ -148,7 +209,10 @@ export default function CalendarImport({ events, setEvents }) {
     );
 
     const newEvents = selected
-      .filter((item) => !item.externalId || !existingIds.has(item.externalId))
+      .filter(
+        (item) =>
+          !item.externalId || !existingIds.has(item.externalId)
+      )
       .map(({ selected: ignored, ...item }) => item);
 
     if (newEvents.length === 0) {
@@ -157,6 +221,7 @@ export default function CalendarImport({ events, setEvents }) {
     }
 
     setEvents((previous) => [...previous, ...newEvents]);
+
     setMessage(`Successfully imported ${newEvents.length} events!`);
     setPreview([]);
   }
@@ -169,9 +234,10 @@ export default function CalendarImport({ events, setEvents }) {
         <h2 style={{ fontSize: 25, marginBottom: 8 }}>
           Import School Calendar
         </h2>
+
         <p style={{ color: "#777", fontSize: 14 }}>
-          Import assignments, tests, and other events from your school's
-          calendar.
+          Import assignments, tests, and events from almost any
+          school calendar that supports standard iCalendar exports.
         </p>
       </div>
 
@@ -185,7 +251,8 @@ export default function CalendarImport({ events, setEvents }) {
         <h3 style={{ marginTop: 0 }}>Upload calendar file</h3>
 
         <p style={{ color: "#777", fontSize: 13 }}>
-          Choose the .ics file you downloaded from your school calendar.
+          Upload a standard .ics file from Canvas, Google Calendar,
+          Outlook, or another school calendar.
           Your file is read directly in your browser.
         </p>
 
@@ -196,11 +263,15 @@ export default function CalendarImport({ events, setEvents }) {
         />
 
         {error && (
-          <p style={{ color: "#dc4545", marginBottom: 0 }}>{error}</p>
+          <p style={{ color: "#dc4545", marginBottom: 0 }}>
+            {error}
+          </p>
         )}
 
         {message && (
-          <p style={{ color: "#238653", marginBottom: 0 }}>{message}</p>
+          <p style={{ color: "#238653", marginBottom: 0 }}>
+            {message}
+          </p>
         )}
       </div>
 
@@ -232,7 +303,9 @@ export default function CalendarImport({ events, setEvents }) {
 
           {preview.map((item) => {
             const duplicate = item.externalId &&
-              events.some((event) => event.externalId === item.externalId);
+              events.some(
+                (event) => event.externalId === item.externalId
+              );
 
             return (
               <div
@@ -263,6 +336,16 @@ export default function CalendarImport({ events, setEvents }) {
                     {item.date}
                     {item.location ? ` · ${item.location}` : ""}
                   </p>
+
+                  {item.description && (
+                    <p style={{
+                      color: "#777",
+                      fontSize: 13,
+                      whiteSpace: "pre-wrap"
+                    }}>
+                      {item.description}
+                    </p>
+                  )}
 
                   <select
                     value={item.type}
